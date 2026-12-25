@@ -36,7 +36,17 @@ struct TdmConfig {
   bool flag3 = true;              // +0xb
   int maxQueue = 16;              // +0xc: capacity of frame/config/event/log queues
   bool flag10 = false;            // +0x10
+  // Not stock: leave out of a sweep the pulses that start on many sensors at once (DropFlashes).
+  bool dropFlashes = false;
 };
+
+// Not stock: light that isn't a sweep. A laser crosses the sensors one after another; the IR LEDs of an
+// inside-out headset's controller light every sensor facing them at the same moment. Pulses starting within
+// kFlashSpread of each other on kFlashSensors sensors or more are such a flash and are removed, before the
+// one-hit-per-sensor rule drops those sensors' real hits along with them. Returns how many were removed.
+constexpr double kFlashSpread = 1.5e-6;  // s
+constexpr int kFlashSensors = 4;
+int DropFlashes(std::vector<OpticalSample>* samples);
 
 // Sync pulse classification (0x3e2fc0).
 struct SyncInfo {
@@ -62,6 +72,7 @@ struct TdmEvent {
 
 struct TdmStats {
   int invalidLong = 0, badSensor = 0, runt = 0, total = 0, syncMiss = 0, guardBand = 0;
+  int flashes = 0;  // pulses removed by DropFlashes
 };
 
 class TdmDisambiguator {
@@ -69,6 +80,7 @@ class TdmDisambiguator {
   explicit TdmDisambiguator(const TdmConfig& cfg = {}, int sensorType = 0);
 
   void SetSensorType(int sensorType);
+  void SetDropFlashes(bool on) { cfg_.dropFlashes = on; }
   int SensorType() const { return sensorType_; }
 
   // IDisambiguator slot 8 / 11. Returns flags: bit0 = new base config, bit1 = new frame.
@@ -182,6 +194,8 @@ class TdmDisambiguator {
   std::vector<Identity> known_;
   std::deque<Identity> learned_;
   std::vector<double> widthSample_;  // recent sync-width candidates
+  double nextFlashLog_ = 0;
+  int flashesLogged_ = 0;
 };
 
 }  // namespace lh::tdm

@@ -68,6 +68,28 @@ double SensorTypeWidthOffset(int t) {
   return 0.0;
 }
 
+int DropFlashes(std::vector<OpticalSample>* samples) {
+  auto& v = *samples;
+  if (int(v.size()) < kFlashSensors) return 0;
+  std::vector<size_t> order(v.size());
+  for (size_t i = 0; i < order.size(); i++) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return v[a].time < v[b].time; });
+  std::vector<bool> drop(v.size(), false);
+  for (size_t i = 0; i < order.size(); i++) {
+    uint32_t sensors = 0;
+    size_t j = i;
+    for (; j < order.size() && v[order[j]].time - v[order[i]].time <= kFlashSpread; j++) sensors |= 1u << v[order[j]].sensor;
+    if (Popcount(sensors) >= kFlashSensors)
+      for (size_t k = i; k < j; k++) drop[order[k]] = true;
+  }
+  size_t kept = 0;
+  for (size_t i = 0; i < v.size(); i++)
+    if (!drop[i]) v[kept++] = v[i];
+  const int removed = int(v.size() - kept);
+  v.resize(kept);
+  return removed;
+}
+
 int InferSensorTypeFromSyncWidths(const std::vector<double>& widths) {
   // Each accepted window is 8.33 us wide and the classes are 10.4 us apart, so the
   // offsets land in overlapping windows: counting hits cannot tell 4/8/9/10/11 apart.
@@ -812,6 +834,16 @@ unsigned TdmDisambiguator::ProcessExpectedSync(double t) {
         smp.width = st.ends[size_t(k)] - smp.time;
         smp.angle = (((smp.time + st.ends[size_t(k)]) * 0.5 - s) / (nextSync - s)) * kTwoPi;
         f.samples.push_back(smp);
+      }
+    }
+    if (cfg_.dropFlashes) {
+      stats_.flashes += DropFlashes(&f.samples);
+      if (stats_.flashes > flashesLogged_ && s >= nextFlashLog_) {
+        char buf[128];
+        snprintf(buf, sizeof buf, "flash filter: left out %d pulses that lit many sensors at once\n", stats_.flashes - flashesLogged_);
+        Log(buf);
+        flashesLogged_ = stats_.flashes;
+        nextFlashLog_ = s + 10.0;
       }
     }
     best->sampleSensors[axis].Add(double(sensorsHit));

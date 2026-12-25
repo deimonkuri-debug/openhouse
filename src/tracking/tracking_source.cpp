@@ -21,7 +21,10 @@ tdm::MultiDisambiguator::Mode MultiModeFromEnvironment() {
 
 TrackingSource::TrackingSource(int sensorType, const tdm::TdmConfig& config, bool inferSensorType)
     : inferSensorType_(inferSensorType), tdm_(config, sensorType), multiMode_(MultiModeFromEnvironment()),
-      multi_(sensorType, multiMode_) {}
+      multi_(sensorType, multiMode_) {
+  // Not stock: controller LEDs' flashes out of 1.0 sweeps. LH_KEEP_FLASHES=1 turns it off, to compare.
+  tdm_.SetDropFlashes(!std::getenv("LH_STOCK_FILTER") && !std::getenv("LH_KEEP_FLASHES"));
+}
 
 void TrackingSource::OnImu(const ImuSample& sample) {
   std::lock_guard lock(mutex_);
