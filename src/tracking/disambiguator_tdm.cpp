@@ -78,6 +78,7 @@ constexpr double kLedSpread = 1.5e-6;     // one pulse on every sensor that sees
 constexpr int kLedSensors = 4;            // that many at once is no laser
 constexpr double kLedBurst = 170e-6;      // a burst, or both controllers' together
 constexpr double kLedEarly = 60e-6, kLedLate = 200e-6;  // around where the next one is due
+constexpr double kLedPad = 300e-6;        // looked at before and after a sweep
 constexpr double kLedMinPeriod = 5e-3, kLedMaxPeriod = 50e-3;
 constexpr double kLedForget = 2.0;        // s
 }  // namespace
@@ -898,12 +899,15 @@ unsigned TdmDisambiguator::ProcessExpectedSync(double t) {
     const double s = f.syncTime;
     const double lo = kSampleStart * idealPeriod_ + s;
     const double hi = idealPeriod_ * kSampleEnd + s;
+    // Not stock: a little more than the sweep for LedFilter. A burst cut off by the sweep's start or end left
+    // a pulse or two on two or three sensors, too few to be told from a laser.
+    const double pad = cfg_.dropFlashes ? kLedPad : 0.0;
     int sensorsHit = 0, multi = 0;
     for (int sensor = 0; sensor < 32; sensor++) {
       const PulseStore& st = stores_[sensor];
       if (st.starts.empty()) continue;
       int i0 = 0, i1 = 0;
-      if (!Range(lo, hi, st.starts, &i0, &i1)) continue;
+      if (!Range(lo - pad, hi + pad, st.starts, &i0, &i1)) continue;
       sensorsHit++;
       multi += 1 < i1 - i0;
       for (int k = i0; k < i1; k++) {
@@ -918,6 +922,7 @@ unsigned TdmDisambiguator::ProcessExpectedSync(double t) {
     }
     if (cfg_.dropFlashes) {
       stats_.flashes += leds_.Filter(&f.samples);
+      std::erase_if(f.samples, [&](const OpticalSample& smp) { return smp.time < lo || smp.time > hi; });
       if (stats_.flashes > flashesLogged_ && s >= nextFlashLog_) {
         char buf[128];
         snprintf(buf, sizeof buf, "LED filter: left out %d pulses of a controller's LEDs (a burst every %.2f ms)\n", stats_.flashes - flashesLogged_, 1e3 * leds_.Period());
