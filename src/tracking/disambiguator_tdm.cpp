@@ -68,24 +68,86 @@ double SensorTypeWidthOffset(int t) {
   return 0.0;
 }
 
-int DropFlashes(std::vector<OpticalSample>* samples) {
+namespace {
+constexpr double kLedComb = 16.0e-6;      // between the pulses of a burst
+constexpr double kLedCombTol = 0.4e-6;
+constexpr double kLedMaxWidth = 4.0e-6;   // measured 0.7-3.5 us
+constexpr double kLedSpread = 1.5e-6;     // one pulse on every sensor that sees it
+constexpr int kLedSensors = 4;            // that many at once is no laser
+constexpr double kLedBurst = 170e-6;      // a burst, or both controllers' together
+constexpr double kLedEarly = 60e-6, kLedLate = 200e-6;  // around where the next one is due
+constexpr double kLedMinPeriod = 5e-3, kLedMaxPeriod = 50e-3;
+constexpr double kLedForget = 2.0;        // s
+}  // namespace
+
+int LedFilter::Filter(std::vector<OpticalSample>* samples) {
   auto& v = *samples;
-  if (int(v.size()) < kFlashSensors) return 0;
+  if (v.empty()) return 0;
   std::vector<size_t> order(v.size());
   for (size_t i = 0; i < order.size(); i++) order[i] = i;
   std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return v[a].time < v[b].time; });
-  std::vector<bool> drop(v.size(), false);
-  for (size_t i = 0; i < order.size(); i++) {
+  auto at = [&](size_t i) -> const OpticalSample& { return v[order[i]]; };
+  const size_t n = order.size();
+  std::vector<bool> led(n, false);
+
+  // Many sensors at the same moment, whatever the width.
+  for (size_t i = 0; i < n; i++) {
     uint32_t sensors = 0;
     size_t j = i;
-    for (; j < order.size() && v[order[j]].time - v[order[i]].time <= kFlashSpread; j++) sensors |= 1u << v[order[j]].sensor;
-    if (Popcount(sensors) >= kFlashSensors)
-      for (size_t k = i; k < j; k++) drop[order[k]] = true;
+    for (; j < n && at(j).time - at(i).time <= kLedSpread; j++) sensors |= 1u << at(j).sensor;
+    if (Popcount(sensors) >= kLedSensors)
+      for (size_t k = i; k < j; k++) led[k] = true;
+  }
+  // The same sensor again on the comb.
+  for (size_t i = 0; i < n; i++) {
+    if (at(i).width > kLedMaxWidth) continue;
+    for (size_t j = i + 1; j < n && at(j).time - at(i).time < kLedBurst; j++) {
+      if (at(j).sensor != at(i).sensor || at(j).width > kLedMaxWidth) continue;
+      const double dt = at(j).time - at(i).time, steps = std::round(dt / kLedComb);
+      if (steps >= 1 && std::fabs(dt - steps * kLedComb) < kLedCombTol) led[i] = led[j] = true;
+    }
+  }
+  double first = 0, end = 0;
+  for (size_t i = 0; i < n; i++)
+    if (led[i]) { if (first == 0) first = at(i).time; end = at(i).time; }
+  // The rest of the burst: anything as short, right there (the other controller's, or too few sensors).
+  if (first != 0)
+    for (size_t i = 0; i < n; i++)
+      if (at(i).width <= kLedMaxWidth && at(i).time > std::min(first, end - kLedBurst) - 20e-6 &&
+          at(i).time < std::max(end, first + kLedBurst) + 20e-6) led[i] = true;
+  // Where the next one is due, seen by a sensor or two.
+  if (period_ > 0 && found_ >= 3 && at(0).time - last_ < kLedForget) {
+    for (size_t i = 0; i < n; i++) {
+      if (led[i] || at(i).width > kLedMaxWidth) continue;
+      const double ago = at(i).time - last_, off = ago - std::round(ago / period_) * period_;
+      if (off > -kLedEarly && off < kLedLate) led[i] = true;
+    }
+  }
+  if (first != 0) {
+    const double dt = first - last_;
+    if (last_ > 0 && dt > 0 && dt < kLedForget) {
+      if (period_ > 0) {
+        const double k = std::round(dt / period_);
+        if (k >= 1 && std::fabs(dt - k * period_) < 150e-6) {
+          found_++;
+          period_ += 0.05 * (dt / k - period_);
+        } else if (--found_ <= 0) {
+          period_ = 0;
+          found_ = 0;
+        }
+      }
+      if (period_ == 0 && dt > kLedMinPeriod && dt < kLedMaxPeriod) period_ = dt;
+    } else if (dt >= kLedForget) {
+      found_ = std::min(found_, 1);
+    }
+    last_ = first;
   }
   size_t kept = 0;
-  for (size_t i = 0; i < v.size(); i++)
+  std::vector<bool> drop(n, false);
+  for (size_t i = 0; i < n; i++) drop[order[i]] = led[i];
+  for (size_t i = 0; i < n; i++)
     if (!drop[i]) v[kept++] = v[i];
-  const int removed = int(v.size() - kept);
+  const int removed = int(n - kept);
   v.resize(kept);
   return removed;
 }
@@ -837,10 +899,10 @@ unsigned TdmDisambiguator::ProcessExpectedSync(double t) {
       }
     }
     if (cfg_.dropFlashes) {
-      stats_.flashes += DropFlashes(&f.samples);
+      stats_.flashes += leds_.Filter(&f.samples);
       if (stats_.flashes > flashesLogged_ && s >= nextFlashLog_) {
         char buf[128];
-        snprintf(buf, sizeof buf, "flash filter: left out %d pulses that lit many sensors at once\n", stats_.flashes - flashesLogged_);
+        snprintf(buf, sizeof buf, "LED filter: left out %d pulses of a controller's LEDs (a burst every %.2f ms)\n", stats_.flashes - flashesLogged_, 1e3 * leds_.Period());
         Log(buf);
         flashesLogged_ = stats_.flashes;
         nextFlashLog_ = s + 10.0;

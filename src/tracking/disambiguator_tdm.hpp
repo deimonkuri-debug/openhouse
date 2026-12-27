@@ -36,17 +36,28 @@ struct TdmConfig {
   bool flag3 = true;              // +0xb
   int maxQueue = 16;              // +0xc: capacity of frame/config/event/log queues
   bool flag10 = false;            // +0x10
-  // Not stock: leave out of a sweep the pulses that start on many sensors at once (DropFlashes).
-  bool dropFlashes = false;
+  bool dropFlashes = false;       // not stock: LedFilter
 };
 
-// Not stock: light that isn't a sweep. A laser crosses the sensors one after another; the IR LEDs of an
-// inside-out headset's controller light every sensor facing them at the same moment. Pulses starting within
-// kFlashSpread of each other on kFlashSensors sensors or more are such a flash and are removed, before the
-// one-hit-per-sensor rule drops those sensors' real hits along with them. Returns how many were removed.
-constexpr double kFlashSpread = 1.5e-6;  // s
-constexpr int kFlashSensors = 4;
-int DropFlashes(std::vector<OpticalSample>* samples);
+// Not stock: the IR LEDs of an inside-out headset's controllers, out of 1.0 sweeps.
+//
+// Measured on a VIVE Focus Vision (recording of 2026-12-27, three Trackers 3.0): each controller lights up in
+// bursts of 6-9 pulses, 16.0 us apart and 0.7-3.5 us wide, one burst every 33.34 ms (its headset's camera
+// frames). Two stock 1.0 stations repeat their sweeps every 33.33 ms, so a burst sits on the same station's
+// same axis for tens of seconds. A laser crosses a sensor once per sweep and takes longer over it, so a burst
+// gives itself away: many sensors at once, or one sensor again and again on the 16 us comb. Once found, its
+// next ones are expected a period later, and light too short to be told apart by itself is left out there.
+class LedFilter {
+ public:
+  // Removes the LEDs' pulses from one sweep's samples; returns how many.
+  int Filter(std::vector<OpticalSample>* samples);
+  double Period() const { return period_; }
+
+ private:
+  double last_ = 0;       // start of the last burst found
+  double period_ = 0;     // between bursts, 0: not known yet
+  int found_ = 0;         // bursts that fitted the period
+};
 
 // Sync pulse classification (0x3e2fc0).
 struct SyncInfo {
@@ -72,7 +83,7 @@ struct TdmEvent {
 
 struct TdmStats {
   int invalidLong = 0, badSensor = 0, runt = 0, total = 0, syncMiss = 0, guardBand = 0;
-  int flashes = 0;  // pulses removed by DropFlashes
+  int flashes = 0;  // pulses LedFilter removed
 };
 
 class TdmDisambiguator {
@@ -196,6 +207,7 @@ class TdmDisambiguator {
   std::vector<double> widthSample_;  // recent sync-width candidates
   double nextFlashLog_ = 0;
   int flashesLogged_ = 0;
+  LedFilter leds_;
 };
 
 }  // namespace lh::tdm
