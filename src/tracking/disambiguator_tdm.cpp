@@ -72,6 +72,8 @@ namespace {
 constexpr double kLedComb = 16.0e-6;      // between the pulses of a burst
 constexpr double kLedCombTol = 0.4e-6;
 constexpr double kLedMaxWidth = 4.0e-6;   // measured 0.7-3.5 us
+// Both controllers' pulses can run into one on a sensor that sees both: up to 6.1 us measured.
+constexpr double kLedMergedWidth = 8.0e-6;
 constexpr double kLedSpread = 1.5e-6;     // one pulse on every sensor that sees it
 constexpr int kLedSensors = 4;            // that many at once is no laser
 constexpr double kLedBurst = 170e-6;      // a burst, or both controllers' together
@@ -100,9 +102,9 @@ int LedFilter::Filter(std::vector<OpticalSample>* samples) {
   }
   // The same sensor again on the comb.
   for (size_t i = 0; i < n; i++) {
-    if (at(i).width > kLedMaxWidth) continue;
+    if (at(i).width > kLedMergedWidth) continue;
     for (size_t j = i + 1; j < n && at(j).time - at(i).time < kLedBurst; j++) {
-      if (at(j).sensor != at(i).sensor || at(j).width > kLedMaxWidth) continue;
+      if (at(j).sensor != at(i).sensor || at(j).width > kLedMergedWidth) continue;
       const double dt = at(j).time - at(i).time, steps = std::round(dt / kLedComb);
       if (steps >= 1 && std::fabs(dt - steps * kLedComb) < kLedCombTol) led[i] = led[j] = true;
     }
@@ -122,6 +124,13 @@ int LedFilter::Filter(std::vector<OpticalSample>* samples) {
       const double ago = at(i).time - last_, off = ago - std::round(ago / period_) * period_;
       if (off > -kLedEarly && off < kLedLate) led[i] = true;
     }
+  }
+  // Light on another sensor while the LEDs are lit: a merged pulse, or a hit they spoiled.
+  const std::vector<bool> lit = led;
+  for (size_t i = 0; i < n; i++) {
+    if (led[i] || at(i).width > kLedMergedWidth) continue;
+    for (size_t j = 0; j < n && at(j).time <= at(i).time + at(i).width && !led[i]; j++)
+      led[i] = lit[j] && at(j).time + at(j).width >= at(i).time;
   }
   if (first != 0) {
     const double dt = first - last_;
@@ -245,6 +254,11 @@ void TdmDisambiguator::SetSensorType(int t) {
 }
 
 void TdmDisambiguator::Log(const std::string& s) { PushBounded(logs_, s); }
+
+void TdmDisambiguator::SetDropFlashes(bool on) {
+  cfg_.dropFlashes = on;
+  Log(on ? "LED filter: on\n" : "LED filter: off (LH_KEEP_FLASHES or LH_STOCK_FILTER is set)\n");
+}
 
 void TdmDisambiguator::PushEvent(double t, int type) { PushBounded(events_, TdmEvent{t, type}); }
 
@@ -562,6 +576,10 @@ void TdmDisambiguator::Gather(double lo, double hi, std::vector<Candidate>* out)
     for (int k = i0; k < i1; k++) {
       double a = st.starts[size_t(k)];
       const double e = st.ends[size_t(k)];
+      // Not stock: a controller's LEDs by a sync flash (56 us and up). A burst's many short pulses pushed the
+      // flash itself out of pending_, and one of them at its place stopped the match: up to half of a
+      // tracker's sweeps went missing for 5-6 s, every 46 s.
+      if (cfg_.dropFlashes && e - a <= kLedMergedWidth) continue;
       bool merged = false;
       for (Candidate& c : *out) {
         if (std::fabs(c.start - a) < kMergeTol && std::fabs(c.end - e) < kMergeTol) {

@@ -42,8 +42,8 @@ struct TdmConfig {
 // Not stock: the IR LEDs of an inside-out headset's controllers, out of 1.0 sweeps.
 //
 // Measured on a VIVE Focus Vision (recording of 2026-12-27, three Trackers 3.0): each controller lights up in
-// bursts of 6-9 pulses, 16.0 us apart and 0.7-3.5 us wide, one burst every 33.34 ms (its headset's camera
-// frames). Two stock 1.0 stations repeat their sweeps every 33.33 ms, so a burst sits on the same station's
+// bursts of 6-9 pulses, 16.0 us apart and 0.7-3.5 us wide (6.1 where both controllers' run together), one
+// burst every 33.34 ms (its headset's camera frames). Two stock 1.0 stations repeat their sweeps every 33.33 ms, so a burst sits on the same station's
 // same axis for tens of seconds. A laser crosses a sensor once per sweep and takes longer over it, so a burst
 // gives itself away: many sensors at once, or one sensor again and again on the 16 us comb. Once found, its
 // next ones are expected a period later, and light too short to be told apart by itself is left out there.
@@ -91,7 +91,7 @@ class TdmDisambiguator {
   explicit TdmDisambiguator(const TdmConfig& cfg = {}, int sensorType = 0);
 
   void SetSensorType(int sensorType);
-  void SetDropFlashes(bool on) { cfg_.dropFlashes = on; }
+  void SetDropFlashes(bool on);  // LedFilter, and LED pulses kept away from the sync flashes
   int SensorType() const { return sensorType_; }
 
   // IDisambiguator slot 8 / 11. Returns flags: bit0 = new base config, bit1 = new frame.
