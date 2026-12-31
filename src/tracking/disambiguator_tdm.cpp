@@ -68,6 +68,100 @@ double SensorTypeWidthOffset(int t) {
   return 0.0;
 }
 
+namespace {
+constexpr double kLedComb = 16.0e-6;      // between the pulses of a burst
+constexpr double kLedCombTol = 0.4e-6;
+constexpr double kLedMaxWidth = 4.0e-6;   // measured 0.7-3.5 us
+// Both controllers' pulses can run into one on a sensor that sees both: up to 6.1 us measured.
+constexpr double kLedMergedWidth = 8.0e-6;
+constexpr double kLedSpread = 1.5e-6;     // one pulse on every sensor that sees it
+constexpr int kLedSensors = 4;            // that many at once is no laser
+constexpr double kLedBurst = 170e-6;      // a burst, or both controllers' together
+constexpr double kLedEarly = 60e-6, kLedLate = 200e-6;  // around where the next one is due
+constexpr double kLedPad = 300e-6;        // looked at before and after a sweep
+constexpr double kLedMinPeriod = 5e-3, kLedMaxPeriod = 50e-3;
+constexpr double kLedForget = 2.0;        // s
+}  // namespace
+
+int LedFilter::Filter(std::vector<OpticalSample>* samples) {
+  auto& v = *samples;
+  if (v.empty()) return 0;
+  std::vector<size_t> order(v.size());
+  for (size_t i = 0; i < order.size(); i++) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return v[a].time < v[b].time; });
+  auto at = [&](size_t i) -> const OpticalSample& { return v[order[i]]; };
+  const size_t n = order.size();
+  std::vector<bool> led(n, false);
+
+  // Many sensors at the same moment, whatever the width.
+  for (size_t i = 0; i < n; i++) {
+    uint32_t sensors = 0;
+    size_t j = i;
+    for (; j < n && at(j).time - at(i).time <= kLedSpread; j++) sensors |= 1u << at(j).sensor;
+    if (Popcount(sensors) >= kLedSensors)
+      for (size_t k = i; k < j; k++) led[k] = true;
+  }
+  // The same sensor again on the comb.
+  for (size_t i = 0; i < n; i++) {
+    if (at(i).width > kLedMergedWidth) continue;
+    for (size_t j = i + 1; j < n && at(j).time - at(i).time < kLedBurst; j++) {
+      if (at(j).sensor != at(i).sensor || at(j).width > kLedMergedWidth) continue;
+      const double dt = at(j).time - at(i).time, steps = std::round(dt / kLedComb);
+      if (steps >= 1 && std::fabs(dt - steps * kLedComb) < kLedCombTol) led[i] = led[j] = true;
+    }
+  }
+  double first = 0, end = 0;
+  for (size_t i = 0; i < n; i++)
+    if (led[i]) { if (first == 0) first = at(i).time; end = at(i).time; }
+  // The rest of the burst: anything as short, right there (the other controller's, or too few sensors).
+  if (first != 0)
+    for (size_t i = 0; i < n; i++)
+      if (at(i).width <= kLedMaxWidth && at(i).time > std::min(first, end - kLedBurst) - 20e-6 &&
+          at(i).time < std::max(end, first + kLedBurst) + 20e-6) led[i] = true;
+  // Where the next one is due, seen by a sensor or two.
+  if (period_ > 0 && found_ >= 3 && at(0).time - last_ < kLedForget) {
+    for (size_t i = 0; i < n; i++) {
+      if (led[i] || at(i).width > kLedMaxWidth) continue;
+      const double ago = at(i).time - last_, off = ago - std::round(ago / period_) * period_;
+      if (off > -kLedEarly && off < kLedLate) led[i] = true;
+    }
+  }
+  // Light on another sensor while the LEDs are lit: a merged pulse, or a hit they spoiled.
+  const std::vector<bool> lit = led;
+  for (size_t i = 0; i < n; i++) {
+    if (led[i] || at(i).width > kLedMergedWidth) continue;
+    for (size_t j = 0; j < n && at(j).time <= at(i).time + at(i).width && !led[i]; j++)
+      led[i] = lit[j] && at(j).time + at(j).width >= at(i).time;
+  }
+  if (first != 0) {
+    const double dt = first - last_;
+    if (last_ > 0 && dt > 0 && dt < kLedForget) {
+      if (period_ > 0) {
+        const double k = std::round(dt / period_);
+        if (k >= 1 && std::fabs(dt - k * period_) < 150e-6) {
+          found_++;
+          period_ += 0.05 * (dt / k - period_);
+        } else if (--found_ <= 0) {
+          period_ = 0;
+          found_ = 0;
+        }
+      }
+      if (period_ == 0 && dt > kLedMinPeriod && dt < kLedMaxPeriod) period_ = dt;
+    } else if (dt >= kLedForget) {
+      found_ = std::min(found_, 1);
+    }
+    last_ = first;
+  }
+  size_t kept = 0;
+  std::vector<bool> drop(n, false);
+  for (size_t i = 0; i < n; i++) drop[order[i]] = led[i];
+  for (size_t i = 0; i < n; i++)
+    if (!drop[i]) v[kept++] = v[i];
+  const int removed = int(n - kept);
+  v.resize(kept);
+  return removed;
+}
+
 int InferSensorTypeFromSyncWidths(const std::vector<double>& widths) {
   // Each accepted window is 8.33 us wide and the classes are 10.4 us apart, so the
   // offsets land in overlapping windows: counting hits cannot tell 4/8/9/10/11 apart.
@@ -161,6 +255,11 @@ void TdmDisambiguator::SetSensorType(int t) {
 }
 
 void TdmDisambiguator::Log(const std::string& s) { PushBounded(logs_, s); }
+
+void TdmDisambiguator::SetDropFlashes(bool on) {
+  cfg_.dropFlashes = on;
+  Log(on ? "LED filter: on\n" : "LED filter: off (LH_KEEP_FLASHES or LH_STOCK_FILTER is set)\n");
+}
 
 void TdmDisambiguator::PushEvent(double t, int type) { PushBounded(events_, TdmEvent{t, type}); }
 
@@ -478,6 +577,10 @@ void TdmDisambiguator::Gather(double lo, double hi, std::vector<Candidate>* out)
     for (int k = i0; k < i1; k++) {
       double a = st.starts[size_t(k)];
       const double e = st.ends[size_t(k)];
+      // Not stock: a controller's LEDs by a sync flash (56 us and up). A burst's many short pulses pushed the
+      // flash itself out of pending_, and one of them at its place stopped the match: up to half of a
+      // tracker's sweeps went missing for 5-6 s, every 46 s.
+      if (cfg_.dropFlashes && e - a <= kLedMergedWidth) continue;
       bool merged = false;
       for (Candidate& c : *out) {
         if (std::fabs(c.start - a) < kMergeTol && std::fabs(c.end - e) < kMergeTol) {
@@ -796,12 +899,15 @@ unsigned TdmDisambiguator::ProcessExpectedSync(double t) {
     const double s = f.syncTime;
     const double lo = kSampleStart * idealPeriod_ + s;
     const double hi = idealPeriod_ * kSampleEnd + s;
+    // Not stock: a little more than the sweep for LedFilter. A burst cut off by the sweep's start or end left
+    // a pulse or two on two or three sensors, too few to be told from a laser.
+    const double pad = cfg_.dropFlashes ? kLedPad : 0.0;
     int sensorsHit = 0, multi = 0;
     for (int sensor = 0; sensor < 32; sensor++) {
       const PulseStore& st = stores_[sensor];
       if (st.starts.empty()) continue;
       int i0 = 0, i1 = 0;
-      if (!Range(lo, hi, st.starts, &i0, &i1)) continue;
+      if (!Range(lo - pad, hi + pad, st.starts, &i0, &i1)) continue;
       sensorsHit++;
       multi += 1 < i1 - i0;
       for (int k = i0; k < i1; k++) {
@@ -812,6 +918,17 @@ unsigned TdmDisambiguator::ProcessExpectedSync(double t) {
         smp.width = st.ends[size_t(k)] - smp.time;
         smp.angle = (((smp.time + st.ends[size_t(k)]) * 0.5 - s) / (nextSync - s)) * kTwoPi;
         f.samples.push_back(smp);
+      }
+    }
+    if (cfg_.dropFlashes) {
+      stats_.flashes += leds_.Filter(&f.samples);
+      std::erase_if(f.samples, [&](const OpticalSample& smp) { return smp.time < lo || smp.time > hi; });
+      if (stats_.flashes > flashesLogged_ && s >= nextFlashLog_) {
+        char buf[128];
+        snprintf(buf, sizeof buf, "LED filter: left out %d pulses of a controller's LEDs (a burst every %.2f ms)\n", stats_.flashes - flashesLogged_, 1e3 * leds_.Period());
+        Log(buf);
+        flashesLogged_ = stats_.flashes;
+        nextFlashLog_ = s + 10.0;
       }
     }
     best->sampleSensors[axis].Add(double(sensorsHit));
